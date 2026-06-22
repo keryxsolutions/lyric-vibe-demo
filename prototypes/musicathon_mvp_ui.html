@@ -128,6 +128,10 @@ input:focus{box-shadow:var(--focus-ring)}
 .playlist-cat-add:hover{background:var(--surface-2);color:var(--text)}
 .playlist-row{display:flex;align-items:center;height:28px;padding:0 4px 0 10px;gap:8px;cursor:pointer;color:var(--text-muted);position:relative;white-space:nowrap}
 .playlist-row:hover{color:var(--text);background:var(--surface-2)}
+/* Open-playlist highlight — mirrors .nav-item.active (accent-soft fill + left bar)
+   so the selected playlist reads as active, consistent with vibes/charts. */
+.playlist-row.active{color:var(--text);background:var(--accent-soft)}
+.playlist-row.active::before{content:"";position:absolute;left:0;top:4px;bottom:4px;width:2px;background:var(--accent);border-radius:1px}
   /* T4: row-to-playlist drop highlight (mirrors the player-section.drop-target dotted outline). */
   .playlist-row.drop-target{color:var(--text);background:var(--surface-2);outline:2px dotted var(--accent);outline-offset:-2px}
 .playlist-row .nav-icon{width:18px;text-align:center;font-size:14px;flex-shrink:0}
@@ -211,14 +215,6 @@ input:focus{box-shadow:var(--focus-ring)}
 .filter-btn{height:24px;padding:0 8px;border-radius:4px;font-size:12px;display:flex;align-items:center;gap:4px;color:var(--text-muted);border:1px solid var(--border);background:var(--surface-2);position:relative;white-space:nowrap;flex-shrink:0}
 .filter-btn:hover{border-color:var(--text-muted);color:var(--text)}
   .filter-btn.has-active{border-color:var(--accent);color:var(--accent)}
-  /* T6: segmented All / Owned / Unowned control — playlist views only. Hidden
-     by default; .visible is added only inside a playlist view. Mirrors the
-     .filter-btn / .has-active token language in a compact segmented form. */
-  .ownership-filter{display:none;align-items:center;gap:2px;margin-left:6px;flex-wrap:wrap}
-  .ownership-filter.visible{display:inline-flex}
-  .own-seg{height:24px;padding:0 8px;border-radius:4px;font-size:12px;color:var(--text-muted);border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;gap:4px}
-  .own-seg:hover{border-color:var(--text-muted);color:var(--text)}
-  .own-seg.active{border-color:var(--accent);color:var(--accent)}
 .filter-badge{width:14px;height:14px;border-radius:50%;background:var(--accent);color:var(--accent-on);font-size:12px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .col-toggle{width:28px;height:24px;border-radius:4px;font-size:14px;color:var(--text-muted);border:1px solid var(--border);display:flex;align-items:center;justify-content:center}
 .col-toggle:hover{border-color:var(--text-muted);color:var(--text)}
@@ -268,6 +264,13 @@ input:focus{box-shadow:var(--focus-ring)}
    settings row. */
 .nav-item.lv-drop-above{box-shadow:inset 0 2px 0 var(--accent)}
 .nav-item.lv-drop-below{box-shadow:inset 0 -2px 0 var(--accent)}
+/* Playlist row-reorder drop line (T5 PART B): _renderPlaylistRowDropIndicator
+   adds .lv-drop-above/.lv-drop-below to a tr.track-row. The table is
+   border-collapse:collapse, where box-shadow on <td>/<tr> does NOT render — use a
+   border instead (the same trick .th.drag-over uses). Border widths replace the
+   row's existing 1px edge, so the layout shift is ≤1px and only while dragging. */
+.track-row.lv-drop-above td{border-top:2px solid var(--accent)}
+.track-row.lv-drop-below td{border-bottom:2px solid var(--accent)}
 /* Settings chart-config reorder: a distinct BETWEEN-cards insert marker, not a
    card border. A floating accent bar rendered via pseudo-element in the 6px row
    gap — clearly a "drop here" line, separate from the card's own 1px border. */
@@ -306,6 +309,7 @@ body.lv-col-resizing *{user-select:none;-webkit-user-select:none}
   .vibe-chip.v-Wedding{background:#e8c4f5}
   .vibe-chip.v-Heartbreak{background:#f8b4b0}
 .vibe-chip.v-Uplifting{background:#f5e0a0}
+.vibe-chip.v-Romantic{background:#f4ccd6}
 .vibe-chip.v-Late-Night{background:#c8cdd3}
 .vibe-chip.v-Faith-Neutral{background:#b8ddf8}
   .tag-chips{display:flex;gap:4px;flex-wrap:wrap;overflow:hidden}
@@ -636,7 +640,6 @@ body.lv-col-resizing *{user-select:none;-webkit-user-select:none}
             <span class="view-title" id="viewTitle">All Tracks</span>
             <span class="view-count" id="viewCount"></span>
             <span class="view-count" id="chartEnrichStatus" style="color:var(--warning)"></span>
-            <span class="ownership-filter" id="playlistOwnershipFilter"></span>
           </div>
           <div class="toolbar-spacer"></div>
           <div class="search-wrap">
@@ -932,8 +935,14 @@ function derivedRowToTrack(row){
 function normalizeChartTrack(raw){
   const r=raw||{};
   const exp=r.explicitLevel||"Clean";
+  const id=r.id||("chart_"+safeId((r.artist||"")+"_"+(r.title||"")));
   return{
-    id:r.id||("chart_"+safeId((r.artist||"")+"_"+(r.title||""))),
+    id,
+    // Synthetic membership key so an unowned chart track can be dropped onto a
+    // playlist AND resolve to a row in the playlist view. hasRealAudioFile
+    // excludes the "chart:" prefix, so these stay "unowned"; owned chart rows
+    // keep their real file_path via mergeChartWithLibrary (library fields win).
+    file_path:"chart:"+id,
     title:r.title||"",artist:r.artist||"",album:"",year:r.year||"",genre:r.genre||"",
     duration:"",bpm:"",key:"",energy:"",explicitLevel:exp,analysisStatus:"Analyzed",
     isrc:r.isrc||"",inQueue:false,coverInitials:coverInitialsFor(r.artist),
@@ -1263,7 +1272,14 @@ const FILTER_DEFS=[
   {id:"themes",label:"Theme",options:()=>[...new Set(tracks.flatMap(t=>themeTagsForTrack(t)))].sort(),optionLabel:opt=>displayTagLabel(opt),match:(t,vals)=>atomicPrefixFilterMatch(t,"theme_",vals)},
   {id:"explicitLevel",label:"Explicit",options:()=>EXPLICIT_LEVELS},
   {id:"rating",label:"Rating",options:()=>["none","1","2","3","4","5"],optionLabel:opt=>opt==="none"?"No rating":opt+"★",match:(t,vals)=>ratingFilterMatch(t.rating,vals)},
-    {id:"analysisStatus",label:"Status",options:()=>["Analyzed","Queued","Needs Review","No Match Found","Error"]}
+    {id:"analysisStatus",label:"Status",options:()=>["Analyzed","Queued","Needs Review","No Match Found","Error"]},
+  // T6: Ownership filter — PLAYLIST VIEWS ONLY (gated by `applicable`). Replaces
+  // the old segmented All/Owned/Unowned toolbar control that broke the toolbar
+  // layout. It's just another multi-select filter: empty = All, Owned and/or
+  // Unowned combine with OR. The match delegates to ownershipFilterMatch (the
+  // DOM-free predicate eval-tested in tests/test_ui_ownership_filter.js).
+  {id:"ownership",label:"Ownership",options:()=>["owned","unowned"],optionLabel:opt=>opt==="owned"?"Owned":"Unowned",
+    match:(t,vals)=>!vals.length||vals.some(v=>ownershipFilterMatch(t,v)),applicable:()=>isPlaylistView()}
 ];
 
 // E1 (Pass 6 §3.x): column layouts are keyed by coarse layout PROFILE — not per
@@ -1292,7 +1308,7 @@ const state={
   visibleColumns:_LIB_DEFAULT_VISIBLE.slice(),
   columnOrder:ALL_COLUMNS.map(c=>c.id),
   columnLayouts:{},
-  filters:{key:[],bpmRange:[],energyRange:[],genre:[],vibes:[],moods:[],themes:[],explicitLevel:[],rating:[],analysisStatus:[]},
+  filters:{key:[],bpmRange:[],energyRange:[],genre:[],vibes:[],moods:[],themes:[],explicitLevel:[],rating:[],analysisStatus:[],ownership:[]},
   openModal:null,actionsMenuTrackId:null,isDraggingOver:false,
   settingsTab:"general",helpTab:"getting-started",
   settings:{
@@ -1315,9 +1331,6 @@ const state={
   // GET /api/playlists/{id}/tracks (position order). activeView="playlist:"+id.
   activePlaylistId:null,
   playlistMembers:null,
-  // T6: owned/unowned filter (playlist views only). "all" (default) | "owned" |
-  // "unowned". Reset to "all" on leaving/re-entering a playlist view.
-  playlistOwnershipFilter:"all",
   playlistEditDraft:{open:false,id:null,name:"",icon:""},
   playlistDeleteId:null,
   // T7 Export: playlistExportDraft backs the persistent export-confirm modal
@@ -1723,6 +1736,12 @@ function resolvePlaylistMembers(members,tracksByPath){
 function playlistViewRows(){
   const byPath={};
   for(let i=0;i<tracks.length;i++){const t=tracks[i];if(t&&t.file_path)byPath[t.file_path]=t}
+  // Chart pool: an unowned chart member is keyed "chart:<id>" (see
+  // normalizeChartTrack). Index it so a dropped chart item resolves to a row
+  // instead of being omitted as "unresolved". Owned chart rows already resolve
+  // via their real library path above, so this only fills the unowned gap. The
+  // `in byPath` guard never lets a chart entry shadow a real library row.
+  for(let i=0;i<ALL_CHART_TRACKS.length;i++){const t=ALL_CHART_TRACKS[i];if(t&&t.file_path&&!(t.file_path in byPath))byPath[t.file_path]=t}
   return resolvePlaylistMembers(state.playlistMembers||[],byPath);
 }
 function getActiveViewTracks(){
@@ -1743,6 +1762,7 @@ function getActiveViewTracks(){
 function applyFilters(tracks){
   return tracks.filter(t=>{
     for(const def of FILTER_DEFS){
+      if(def.applicable&&!def.applicable())continue;   // e.g. Ownership outside a playlist view
       const vals=state.filters[def.id];
       if(!vals.length)continue;
       if(def.match){if(!def.match(t,vals))return false}
@@ -1900,7 +1920,7 @@ function renderSidebar(){
     const cur=state.activeChart||(CHARTS[0]&&CHARTS[0].id);
     if(state.sidebarCollapsed){
       nav.innerHTML=orderedChartCategories().flatMap(cat=>orderedChartsForCategory(cat).map(c=>Object.assign({category:cat.id,icon:cat.icon},c))).map(c=>{
-        const active=cur===c.id?" active":"";
+        const active=(cur===c.id&&!isPlaylistView())?" active":"";
         return`<div class="nav-item${active}" data-chart="${c.id}" draggable="true" ondragstart="onSidebarChartDragStart(event,'${c.id}')" ondragover="onSidebarDragOver(event)" ondrop="onSidebarChartDrop(event,'${c.id}','${c.category}')" onclick="setChart('${c.id}')" title="${c.name}" tabindex="0" role="button" aria-current="${active?"page":"false"}"><span class="nav-icon">${c.icon}</span><span class="sidebar-count">${c.trackIds.length}</span></div>`;
       }).join("");
       return;
@@ -1910,7 +1930,7 @@ function renderSidebar(){
       const header=`<div class="chart-cat-header${collapsed?" collapsed":""}" onclick="toggleChartCategory('${cat.id}')" role="button" tabindex="0" aria-expanded="${!collapsed}"><span class="chart-cat-chev">▸</span><span class="nav-icon">${cat.icon}</span><span class="sidebar-label">${cat.name}</span></div>`;
       if(collapsed)return`<div class="chart-cat">${header}</div>`;
       const items=orderedChartsForCategory(cat).map(c=>{
-        const active=cur===c.id?" active":"";
+        const active=(cur===c.id&&!isPlaylistView())?" active":"";
         return`<div class="nav-item chart-child${active}" data-chart="${c.id}" draggable="true" ondragstart="onSidebarChartDragStart(event,'${c.id}')" ondragover="onSidebarDragOver(event)" ondrop="onSidebarChartDrop(event,'${c.id}','${cat.id}')" onclick="setChart('${c.id}')" tabindex="0" role="button" aria-current="${active?"page":"false"}"><span class="nav-icon">♯</span><span class="sidebar-label">${c.name}</span><span class="sidebar-count">${c.trackIds.length}</span></div>`;
       }).join("");
       return`<div class="chart-cat">${header}${items}</div>`;
@@ -1951,25 +1971,9 @@ function renderToolbar(){
   const count=getDisplayTrackCount();
   document.getElementById("viewCount").textContent=`(${count} track${count!==1?"s":""})`;
   renderFilterGroup();
-  renderPlaylistOwnershipFilter();
   renderColDropdown();
   updatePaneToggle();
 }
-// T6: segmented All / Owned / Unowned control, rendered ONLY in playlist views
-// (NOT Library/Discover/Charts). Clicking a segment sets
-// state.playlistOwnershipFilter and re-renders the table. Physically absent
-// (display:none + cleared innerHTML) outside a playlist view.
-function renderPlaylistOwnershipFilter(){
-  const el=document.getElementById("playlistOwnershipFilter");
-  if(!el)return;
-  if(!isPlaylistView()){el.innerHTML="";el.classList.remove("visible");return}
-  const cur=state.playlistOwnershipFilter||"all";
-  const opts=[["all","All"],["owned","Owned"],["unowned","Unowned"]];
-  el.innerHTML=opts.map(([k,lab])=>`<button type="button" class="own-seg${cur===k?" active":""}" onclick="setPlaylistOwnershipFilter('${k}')" aria-pressed="${cur===k}" aria-label="Ownership: ${lab}">${lab}</button>`).join("");
-  el.classList.add("visible");
-}
-function setPlaylistOwnershipFilter(mode){state.playlistOwnershipFilter=mode;renderToolbar();renderTable()}
-
 function updatePaneToggle(){
   const btn=document.getElementById("playerInfoBtn");
   if(btn)btn.textContent=state.rightPaneOpen?"Hide Info":"Song Info";
@@ -1980,7 +1984,7 @@ function renderFilterGroup(){
   // F3: the vibes filter is no longer suppressed on vibe views — every filter
   // def renders everywhere (the current vibe is excluded from the vibes options
   // and the match is the AND/OR vibeFilterMatch on vibe views).
-  const defs=FILTER_DEFS;
+  const defs=FILTER_DEFS.filter(d=>!d.applicable||d.applicable());
   g.innerHTML=defs.map(def=>{
     const active=state.filters[def.id].length;
     return`<div style="position:relative"><button class="filter-btn${active?" has-active":""}" onclick="toggleFilterMenu('${def.id}')" aria-label="Filter ${def.label}">${def.label}${active?` <span class="filter-badge">${active}</span>`:""} ▾</button><div class="filter-dropdown" id="filter-${def.id}">${def.options().map(opt=>{const lab=def.optionLabel?def.optionLabel(opt):opt;return`<label><input type="checkbox" ${state.filters[def.id].includes(opt)?"checked":""} onchange="toggleFilter('${def.id}','${opt}')">${lab}</label>`}).join("")}</div></div>`;
@@ -2036,11 +2040,8 @@ function getVisibleCols(){
 
 function renderTable(){
   let tracks=getActiveViewTracks();
-  // T6: owned/unowned filter — playlist views only. Applied AFTER the view
-  // tracks resolve and BEFORE applySearch/applySort. Each row keeps its stored
-  // _playlistPosition (NO resequencing — the # column shows gaps, matching the
-  // non-destructive chart-position pattern).
-  if(isPlaylistView())tracks=tracks.filter(t=>ownershipFilterMatch(t,state.playlistOwnershipFilter));
+  // T6: ownership is now an Ownership entry in FILTER_DEFS (applyFilters),
+  // gated to playlist views via its `applicable` predicate — no special block.
   tracks=applyFilters(tracks);
   tracks=applySearch(tracks);
   tracks=applySort(tracks);
@@ -2469,7 +2470,15 @@ function toast(msg){
 // (per-tab) activeView/activeChart via profileForView().
 const PER_TAB_KEYS=["activeView","activeChart","selectedTrackId","searchQuery","filters","sortStates"];
 const TAB_STASH={library:null,discover:null};
-function snapshotTab(){const o={};PER_TAB_KEYS.forEach(k=>{try{o[k]=JSON.parse(JSON.stringify(state[k]))}catch(e){o[k]=null}});return o}
+function snapshotTab(){const o={};PER_TAB_KEYS.forEach(k=>{try{o[k]=JSON.parse(JSON.stringify(state[k]))}catch(e){o[k]=null}});
+  // A playlist view is a transient drill-in, NOT a tab's restorable home state.
+  // Strip it when stashing so an open playlist can't pollute the tab stash —
+  // otherwise returning to the tab (e.g. Discover) resurrects the playlist rows
+  // instead of the tab's own content (charts), making charts look broken. "all"
+  // is the safe replacement: valid on Library (shows every track) and ignored on
+  // Discover (the discover branch in getActiveViewTracks is reached first).
+  if(typeof o.activeView==="string"&&o.activeView.indexOf("playlist:")===0)o.activeView="all";
+  return o}
 function restoreTab(o){if(!o)return;PER_TAB_KEYS.forEach(k=>{if(o[k]!==undefined)state[k]=o[k]})}
 function updateTabUI(){
   const lib=state.headerTab==="library";
@@ -2485,6 +2494,13 @@ function switchTab(tab){
   state.headerTab=tab;
   const had=!!TAB_STASH[tab];
   restoreTab(TAB_STASH[tab]);
+  // A playlist view is a drill-in scoped to the tab it was opened in; switching
+  // tabs must leave it. On the FIRST visit to a tab its stash is null, so
+  // restoreTab is a no-op and a leaked activeView="playlist:X" would otherwise
+  // make the new tab keep showing the playlist (charts looked broken). Fall back
+  // to "all": valid on Library, and ignored on Discover (the chart branch in
+  // getActiveViewTracks is reached before activeView is consulted).
+  if(isPlaylistView())state.activeView="all";
   if(tab==="discover"){
     if(CHARTS.length&&(!state.activeChart||!CHARTS.find(c=>c.id===state.activeChart)))state.activeChart=CHARTS[0].id;
     const ch=getActiveChart();
@@ -2502,12 +2518,20 @@ function switchTab(tab){
   closeAllMenus();renderSidebar();renderToolbar();renderTable();renderPlayer();renderRightPane();
 }
 function toggleChartCategory(id){state.chartCatCollapsed[id]=!state.chartCatCollapsed[id];renderSidebar();}
-function setChart(id){saveSortState();state.activeChart=id;restoreSortState();closeAllMenus();
+function setChart(id){saveSortState();state.activeChart=id;
+  // Leave any open playlist view: getActiveViewTracks() checks isPlaylistView()
+  // BEFORE the discover branch, so a stale activeView="playlist:X" would keep
+  // winning and the selected chart would appear empty (still showing the
+  // playlist's rows). Clear it so the chart takes over.
+  if(isPlaylistView()){
+    state.activeView=null;state.activePlaylistId=null;state.playlistMembers=null;state.filters.ownership=[];
+  }
+  restoreSortState();closeAllMenus();
   const ch=getActiveChart();
   if(ch&&!ch.trackIds.includes(state.selectedTrackId))state.selectedTrackId=ch.trackIds[0]||null;
   renderSidebar();renderToolbar();renderTable();
   enrichChartTracks();}
-function setView(v){saveSortState();state.activeView=v;state.activePlaylistId=null;state.playlistMembers=null;state.playlistOwnershipFilter="all";restoreSortState();closeAllMenus();renderSidebar();renderToolbar();loadColumnLayout(activeProfile())}
+function setView(v){saveSortState();state.activeView=v;state.activePlaylistId=null;state.playlistMembers=null;state.filters.ownership=[];restoreSortState();closeAllMenus();renderSidebar();renderToolbar();loadColumnLayout(activeProfile())}
 function visibleTrackIds(){let ts=getActiveViewTracks();ts=applyFilters(ts);ts=applySearch(ts);ts=applySort(ts);return ts.map(t=>t.id)}
 function selectAllVisible(){state.selectedTrackIds=visibleTrackIds().slice();state.selectionAnchorId=state.selectedTrackIds[0]||null;renderTable()}
 // Selection generation token + abort controller for #18 (stale sidebar
@@ -3289,7 +3313,12 @@ function renderSidebarPlaylists(){
     :list.map(p=>{
         const hasIcon=!!(p.icon&&String(p.icon).trim());
         const iconChar=hasIcon?escapeHtml(String(p.icon)):"&nbsp;"; // P2: escape the icon; no default icon — whitespace when none
-        return`<div class="playlist-row" data-pl="${p.id}" draggable="true" ondragstart="onSidebarPlaylistDragStart(event,'${jsString(String(p.id))}')" onclick="openPlaylistView('${jsString(String(p.id))}')" ondragover="onPlaylistDragOver(event)" ondragleave="onPlaylistDragLeave(event)" ondrop="onPlaylistDrop(event,'${jsString(String(p.id))}')" tabindex="0" role="button" title="${escapeHtml(p.name||"")}"><span class="nav-icon">${iconChar}</span><span class="sidebar-label">${escapeHtml(p.name||"")}</span><button class="pl-menu-btn" aria-label="Playlist actions" title="Playlist actions" onclick="event.stopPropagation();openPlaylistMenu('${jsString(String(p.id))}',this)">⋯</button></div>`;
+        // Highlight the open playlist (mirrors vibe/chart .active) so the sidebar
+        // reflects what the table is showing. Only ONE sidebar item should read as
+        // active at a time; charts/vibes suppress their own .active while a
+        // playlist view is open (see renderSidebar chart branch).
+        const active=(isPlaylistView()&&String(state.activePlaylistId)===String(p.id))?" active":"";
+        return`<div class="playlist-row${active}" data-pl="${p.id}" draggable="true" ondragstart="onSidebarPlaylistDragStart(event,'${jsString(String(p.id))}')" onclick="openPlaylistView('${jsString(String(p.id))}')" ondragover="onPlaylistDragOver(event)" ondragleave="onPlaylistDragLeave(event)" ondrop="onPlaylistDrop(event,'${jsString(String(p.id))}')" tabindex="0" role="button" aria-current="${active?"page":"false"}" title="${escapeHtml(p.name||"")}"><span class="nav-icon">${iconChar}</span><span class="sidebar-label">${escapeHtml(p.name||"")}</span><button class="pl-menu-btn" aria-label="Playlist actions" title="Playlist actions" onclick="event.stopPropagation();openPlaylistMenu('${jsString(String(p.id))}',this)">⋯</button></div>`;
       }).join("");
   // The + button is icon-only (tooltip "New playlist") behind the category title.
   el.innerHTML=`<div class="playlist-cat-header"><span class="sidebar-label">Playlists</span><button class="playlist-cat-add" id="btnAddPlaylist" title="New playlist" aria-label="New playlist" onclick="openPlaylistModal(null)">+</button></div>${rows}`;
@@ -3303,8 +3332,8 @@ async function openPlaylistView(id){
   saveSortState();
   state.activePlaylistId=id;
   state.activeView="playlist:"+id;
-  // T6: re-entering a playlist always starts at All (owned/unowned reset).
-  state.playlistOwnershipFilter="all";
+  // T6: re-entering a playlist always starts at All (Ownership filter cleared).
+  state.filters.ownership=[];
   let members=[];
   try{
     const r=await fetch("/api/playlists/"+encodeURIComponent(id)+"/tracks");
@@ -4139,6 +4168,12 @@ function tagPictureUrl(tags){try{const p=tags&&tags.picture;if(p&&p.data&&p.form
 const SESSION_COVERS={};
 function rememberSessionCover(filePath,url){if(filePath&&url)SESSION_COVERS[filePath]=url}
 function applySessionCoverFallbacks(){tracks.forEach(t=>{if(t&&t.file_path&&SESSION_COVERS[t.file_path])t.cover_fallback_url=SESSION_COVERS[t.file_path]})}
+// Add paths to the Analysis-Queue list WITHOUT rendering. Used by the desktop
+// drop's progressive path: save the queue first, then ONE loadLibrary() reads it
+// during its own render → new track appears AND is marked queued in a single
+// render set (markAddedTracksQueued renders 5 components, so calling it then
+// loadLibrary would double-render; this avoids that).
+function addPathsToQueueNoRender(filePaths){const set=new Set(readQueueList());(filePaths||[]).filter(Boolean).forEach(fp=>set.add(String(fp)));saveQueueList([...set])}
 function markAddedTracksQueued(filePaths){const set=new Set(readQueueList());(filePaths||[]).filter(Boolean).forEach(fp=>set.add(String(fp)));saveQueueList([...set]);tracks.forEach(t=>{t.inQueue=set.has(trackQueueKey(t))});renderSidebar();renderToolbar();if(state.activeView==="queue")renderTable();renderRightPane();renderPlayer()}
 function readAudioDuration(file){
   return new Promise(res=>{

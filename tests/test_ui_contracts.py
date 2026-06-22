@@ -1580,6 +1580,29 @@ def test_i7_playback_drop_and_vibe_gradient_contracts():
            overflow)
 
 
+def test_vibe_chip_colors_complete():
+    """Every DEFAULT vibe must have a .vibe-chip.v-<Name>{background:…} rule.
+    Chips render dark text (--tag-text #111) on a light background; a vibe with
+    no background rule falls back to transparent and is unreadable in dark mode
+    (the Romantic-on-black regression). Cross-checks ORIGINAL_DEFAULTS names
+    against the chip CSS so a renamed/added vibe can't silently lose its color."""
+    ui = UI_PATH.read_text(encoding="utf-8")
+    # ORIGINAL_DEFAULTS=[{...,name:"..."},…] — scope to the array's own close
+    # (\n] on its own line; the per-entry tags:["…"] `]` is inline, not matched).
+    start = ui.find("ORIGINAL_DEFAULTS")
+    end = ui.find("\n]", start)
+    block = ui[start:end] if end > start else ""
+    names = re.findall(r'name:"([^"]+)"', block)
+    report("ORIGINAL_DEFAULTS default vibe names found", len(names) >= 8, str(names))
+    missing = []
+    for nm in names:
+        cls = "v-" + nm.replace(" ", "-")
+        if not re.search(r'\.vibe-chip\.' + re.escape(cls) + r'\{[^}]*background:', ui):
+            missing.append(nm)
+    report("every default vibe has a .vibe-chip background rule",
+           not missing, ("missing chip bg for: " + ", ".join(missing)) if missing else "")
+
+
 # ── Issues 7 S8/S9: row menu toggle/position + instant selection ─────────────
 def test_i7_row_menu_toggle_and_instant_selection():
     ui = UI_PATH.read_text(encoding="utf-8")
@@ -2433,6 +2456,16 @@ def test_t5_playlists_member_reorder():
     report("onPlaylistRowDragOver gates on isPlaylistView()",
            bool(over) and "isPlaylistView()" in over, over[:300])
 
+    # Regression guard: the indicator adds .lv-drop-above/.lv-drop-below to a
+    # tr.track-row, so there MUST be a visible CSS rule for it. The table is
+    # border-collapse:collapse, where box-shadow on <td> does NOT paint — the
+    # rule must use a border (the .th.drag-over trick). A missing rule was the
+    # "no drop line shows" bug.
+    report("playlist row drop indicator has visible CSS (.track-row.lv-drop-* border)",
+           re.search(r'\.track-row\.lv-drop-above\s+td\{[^}]*border-top:2px\s+solid\s+var\(--accent\)', ui) is not None
+           and re.search(r'\.track-row\.lv-drop-below\s+td\{[^}]*border-bottom:2px\s+solid\s+var\(--accent\)', ui) is not None,
+           "no .track-row.lv-drop-* border CSS")
+
     drop = extract_function(ui, "onPlaylistRowDrop")
     report("onPlaylistRowDrop handler defined", bool(drop), "no onPlaylistRowDrop")
     report("onPlaylistRowDrop reads getData('text/playlist-src-idx')",
@@ -2549,24 +2582,39 @@ def test_t5_playlists_sidebar_reorder():
 
 
 def test_t6_playlists_ownership_filter():
-    """T6 (Playlists handoff): an owned/unowned filter that appears ONLY in
-    playlist views (never Library/Discover/Charts). A segmented All (default) /
-    Owned / Unowned control renders in the toolbar; clicking sets
-    state.playlistOwnershipFilter and re-renders. "Owned" reuses hasRealAudioFile
-    verbatim (real file_path; NOT drop:/chart:). The filter is applied in the
-    renderTable pipeline AFTER getActiveViewTracks and BEFORE applySearch/
-    applySort, gated on isPlaylistView(), and does NOT resequence the per-row
-    _playlistPosition (gaps are expected). The match math lives in a DOM-free
-    ownershipFilterMatch helper (eval-tested in tests/test_ui_ownership_filter.js).
-    Re-entering a playlist starts at All (reset in setView/openPlaylistView)."""
+    """T6 (Playlists): the owned/unowned filter is an Ownership entry in
+    FILTER_DEFS — a dropdown in the filter row, just like Key/BPM/Genre — NOT a
+    separate segmented toolbar control (that broke the toolbar layout). It is
+    gated to playlist views via an `applicable` predicate, multi-select (empty
+    selection = All; Owned/Unowned OR-combine), and its match delegates to the
+    DOM-free ownershipFilterMatch helper (eval-tested in
+    tests/test_ui_ownership_filter.js). applyFilters/renderFilterGroup honor
+    `applicable`; re-entering a playlist clears the filter.
+
+    Also locks the chart→playlist fix: chart tracks carry a synthetic "chart:"
+    file_path (normalizeChartTrack) and playlistViewRows indexes the chart pool,
+    so an unowned chart item dropped onto a playlist resolves to a row instead of
+    silently vanishing."""
     ui = UI_PATH.read_text(encoding="utf-8")
 
-    # State carries the filter with a default of "all".
-    report("state.playlistOwnershipFilter defaults to 'all'",
-           re.search(r'playlistOwnershipFilter\s*:\s*"all"', ui) is not None,
-           'no playlistOwnershipFilter:"all" default')
+    # Ownership is a FILTER_DEF entry (dropdown in the filter row), gated to
+    # playlist views, multi-select over Owned/Unowned, delegating to the pure
+    # ownershipFilterMatch helper. The object literal has no nested braces, so a
+    # [^}]* span captures it cleanly.
+    m = re.search(r'\{id:"ownership"[^}]*\}', ui)
+    report("Ownership is a FILTER_DEFS entry (id=ownership)",
+           bool(m), "no {id:\"ownership\"} in FILTER_DEFS")
+    report("Ownership filter gated to playlist views (applicable: isPlaylistView)",
+           bool(m) and "applicable" in m.group(0) and "isPlaylistView" in m.group(0),
+           m.group(0)[:200] if m else "missing")
+    report("Ownership options are Owned/Unowned (empty selection = All)",
+           bool(m) and '"owned"' in m.group(0) and '"unowned"' in m.group(0),
+           m.group(0)[:200] if m else "missing")
+    report("Ownership match delegates to ownershipFilterMatch (empty vals = All)",
+           bool(m) and "ownershipFilterMatch(t," in m.group(0) and "!vals.length" in m.group(0),
+           m.group(0)[:220] if m else "missing")
 
-    # Pure, DOM-free match helper (defined near hasRealAudioFile).
+    # The pure match helper is unchanged (eval-tested separately).
     ofm = extract_function(ui, "ownershipFilterMatch")
     report("ownershipFilterMatch pure helper defined", bool(ofm), "no ownershipFilterMatch function")
     report("ownershipFilterMatch is DOM-free (no document/window refs)",
@@ -2575,54 +2623,91 @@ def test_t6_playlists_ownership_filter():
            bool(ofm) and 'mode==="owned"' in ofm and "hasRealAudioFile(track)" in ofm, ofm[:200] if ofm else "")
     report("ownershipFilterMatch inverts hasRealAudioFile for 'unowned'",
            bool(ofm) and 'mode==="unowned"' in ofm and "!hasRealAudioFile(track)" in ofm, ofm[:240] if ofm else "")
-    report("ownershipFilterMatch returns true for 'all' (inclusive fall-through)",
-           bool(ofm) and "return true" in ofm, ofm[:200] if ofm else "")
 
-    # The render pipeline applies the filter ONLY in a playlist view, after the
-    # view tracks resolve and before search/sort. No position resequencing.
+    # applyFilters + renderFilterGroup honor `applicable` so Ownership only shows
+    # and applies inside a playlist view.
+    af = extract_function(ui, "applyFilters")
+    report("applyFilters skips non-applicable filter defs",
+           bool(af) and "def.applicable" in af and "!def.applicable()" in af,
+           af[:200] if af else "missing applyFilters")
+    rfg = extract_function(ui, "renderFilterGroup")
+    report("renderFilterGroup renders only applicable filter defs",
+           bool(rfg) and "applicable" in rfg, rfg[:200] if rfg else "missing renderFilterGroup")
+
+    # Ownership (now via applyFilters) still runs before search/sort in renderTable.
     render = extract_function(ui, "renderTable")
-    report("renderTable gates the ownership filter on isPlaylistView()",
-           bool(render) and "isPlaylistView()" in render
-           and "ownershipFilterMatch(" in render, render[:260] if render else "missing renderTable")
-    # The filter must come BEFORE applySearch/applySort (anchored right after the
-    # view-track source resolves). Confirm it precedes both in the pipeline.
     if render:
-        ofm_idx = render.find("ownershipFilterMatch(")
+        af_idx = render.find("applyFilters(")
         search_idx = render.find("applySearch(")
         sort_idx = render.find("applySort(")
-        report("ownership filter applied before applySearch/applySort in the pipeline",
-               ofm_idx != -1 and search_idx != -1 and sort_idx != -1
-               and ofm_idx < search_idx < sort_idx,
-               "ofm=%d search=%d sort=%d" % (ofm_idx, search_idx, sort_idx))
+        report("ownership (in applyFilters) applied before search/sort in renderTable",
+               af_idx != -1 and search_idx != -1 and sort_idx != -1
+               and af_idx < search_idx < sort_idx,
+               "af=%d search=%d sort=%d" % (af_idx, search_idx, sort_idx))
 
-    # A toolbar element + renderer exist; the renderer is gated to playlist views.
-    report("ownership filter toolbar element present (id=playlistOwnershipFilter)",
-           re.search(r'id="playlistOwnershipFilter"', ui) is not None,
-           "no #playlistOwnershipFilter element")
-    rpof = extract_function(ui, "renderPlaylistOwnershipFilter")
-    report("renderPlaylistOwnershipFilter renderer defined", bool(rpof), "missing renderPlaylistOwnershipFilter")
-    report("renderPlaylistOwnershipFilter renders ONLY in a playlist view (gated)",
-           bool(rpof) and "isPlaylistView()" in rpof, rpof[:240] if rpof else "")
-    # The three segmented labels exist.
-    report("ownership filter exposes the All/Owned/Unowned labels",
-           bool(rpof) and '"All"' in rpof and '"Owned"' in rpof and '"Unowned"' in rpof,
-           rpof[:200] if rpof else "missing renderer")
-    # Clicking a segment sets state + re-renders.
-    spof = extract_function(ui, "setPlaylistOwnershipFilter")
-    report("setPlaylistOwnershipFilter handler defined", bool(spof), "missing setPlaylistOwnershipFilter")
-    report("setPlaylistOwnershipFilter sets state.playlistOwnershipFilter",
-           bool(spof) and "state.playlistOwnershipFilter=" in spof, spof[:200] if spof else "")
-    report("setPlaylistOwnershipFilter re-renders the table",
-           bool(spof) and "renderTable(" in spof, spof[:200] if spof else "")
+    # The OLD segmented control is GONE — no leftover state/element/renderer/CSS.
+    report("no playlistOwnershipFilter state field remains",
+           "playlistOwnershipFilter" not in ui, "stale playlistOwnershipFilter reference")
+    report("no #playlistOwnershipFilter toolbar element remains",
+           'id="playlistOwnershipFilter"' not in ui, "stale #playlistOwnershipFilter element")
+    report("no renderPlaylistOwnershipFilter renderer remains",
+           "renderPlaylistOwnershipFilter" not in ui, "stale renderPlaylistOwnershipFilter")
+    report("no setPlaylistOwnershipFilter handler remains",
+           "setPlaylistOwnershipFilter" not in ui, "stale setPlaylistOwnershipFilter")
+    report("no .ownership-filter / .own-seg CSS remains",
+           "ownership-filter" not in ui and "own-seg" not in ui, "stale ownership CSS")
 
-    # Re-entering a playlist starts at All: the filter resets to "all" when
-    # leaving a playlist view (setView) and when opening one (openPlaylistView).
+    # Re-entering / leaving a playlist clears the Ownership filter (back to All).
     sv = extract_function(ui, "setView")
     opv = extract_function(ui, "openPlaylistView")
-    report("setView resets playlistOwnershipFilter to 'all' (leaving a playlist)",
-           bool(sv) and 'playlistOwnershipFilter="all"' in sv, sv[:300] if sv else "missing setView")
-    report("openPlaylistView resets playlistOwnershipFilter to 'all' (re-enter at All)",
-           bool(opv) and 'playlistOwnershipFilter="all"' in opv, opv[:300] if opv else "missing openPlaylistView")
+    report("setView clears the Ownership filter when leaving a playlist",
+           bool(sv) and 'state.filters.ownership=[]' in sv, sv[:300] if sv else "missing setView")
+    report("openPlaylistView clears the Ownership filter (re-enter at All)",
+           bool(opv) and 'state.filters.ownership=[]' in opv, opv[:300] if opv else "missing openPlaylistView")
+
+    # Chart→playlist fix: chart tracks carry a synthetic chart:<id> membership
+    # key and the playlist view indexes the chart pool, so dropped chart items
+    # resolve instead of being omitted as "unresolved".
+    nct = extract_function(ui, "normalizeChartTrack")
+    report("normalizeChartTrack gives chart tracks a chart:<id> membership key",
+           bool(nct) and 'file_path:"chart:"+id' in nct, nct[:260] if nct else "missing normalizeChartTrack")
+    pvr = extract_function(ui, "playlistViewRows")
+    report("playlistViewRows indexes the chart pool so chart members resolve",
+           bool(pvr) and "ALL_CHART_TRACKS" in pvr, pvr[:260] if pvr else "missing playlistViewRows")
+
+    # Regression guard for "charts appear empty after opening a playlist":
+    # getActiveViewTracks() checks isPlaylistView() BEFORE the discover branch,
+    # so a stale activeView="playlist:X" made a clicked chart keep showing the
+    # playlist. Selecting a chart must LEAVE the playlist view, and a playlist
+    # view must never be stashed as a tab's restorable home state.
+    sc = extract_function(ui, "setChart")
+    report("setChart leaves an open playlist view (clears activeView/activePlaylistId)",
+           bool(sc) and "isPlaylistView()" in sc and "activeView=null" in sc
+           and "activePlaylistId=null" in sc, sc[:300] if sc else "missing setChart")
+    st = extract_function(ui, "snapshotTab")
+    report("snapshotTab does not stash a playlist view (strips playlist: → 'all')",
+           bool(st) and 'indexOf("playlist:")' in st and 'o.activeView="all"' in st,
+           st[:300] if st else "missing snapshotTab")
+
+    # Regression guard for sidebar-highlight consistency: exactly ONE sidebar
+    # item may read as active, and it must match the table. The open playlist
+    # highlights (mirroring vibes/charts); charts suppress their own .active
+    # while a playlist view is open; and switching tabs leaves a playlist view
+    # even on first visit (destination stash is null → restoreTab is a no-op).
+    rsp = extract_function(ui, "renderSidebarPlaylists")
+    report("open playlist gets .active (mirrors vibe/chart highlight)",
+           bool(rsp) and "isPlaylistView()" in rsp and "state.activePlaylistId" in rsp
+           and 'playlist-row${active}' in rsp, rsp[:300] if rsp else "missing renderSidebarPlaylists")
+    report(".playlist-row.active CSS exists (accent fill + left bar)",
+           ".playlist-row.active{" in ui and "accent-soft" in ui, "no .playlist-row.active style")
+    report("chart .active is suppressed while a playlist view is open",
+           re.search(r'cur===c\.id&&!isPlaylistView\(\)', ui) is not None,
+           "chart active not gated on !isPlaylistView()")
+    sw = extract_function(ui, "switchTab")
+    report("switchTab leaves a playlist view even on first tab visit (stash=null)",
+           bool(sw) and "restoreTab(" in sw
+           and sw.find("isPlaylistView()") > sw.find("restoreTab(")
+           and 'state.activeView="all"' in sw, sw[:340] if sw else "missing switchTab")
 
 
 def test_playback_path_surgical_no_full_rebuild():
@@ -2699,6 +2784,7 @@ if __name__ == "__main__":
     test_i8_phase9_pywebview_fixes()
     test_i7_chart_vibe_order_config_contracts()
     test_i7_playback_drop_and_vibe_gradient_contracts()
+    test_vibe_chip_colors_complete()
     test_i7_row_menu_toggle_and_instant_selection()
     test_i8_preview_player()
     test_i7_custom_vibe_prefix_group_wiring()

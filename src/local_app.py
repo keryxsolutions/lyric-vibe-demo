@@ -1409,23 +1409,44 @@ class Api:
             return
         host, port, ui_queue = self._intake
 
-        remaining = _dnd_state.get('paths') or []
+        raw = _dnd_state.get('paths') or []
         wanted = [str(n) for n in (names or [])]
         paths: list[str] = []
-        # Mirror pywebview's own name→path matching (webview/util.py) so a single
-        # drop consumes exactly its files and leaves no stale entries behind.
+        # O(N) name→path match. This used to be an O(N²) nested scan: for EACH of
+        # the N dropped names it copied the whole captured list and ran
+        # urllib.parse.unquote() on every entry while searching for the match.
+        # At N≈1500 files that is ~2.2M unquote() calls + ~2.2M list-element
+        # copies, all on the pywebview bridge thread BEFORE the intake thread is
+        # spawned — so for many seconds after the drop NO "Analyzing…" status
+        # reached the UI, which reads as the window freezing between drop and the
+        # first progress update. Keying the captured basenames once into a dict
+        # collapses it to one pass + N O(1) lookups. Semantics are identical to
+        # the old remove-on-match loop (covered by
+        # test_native_drop_matches_dnd_paths_to_names): each name consumes the
+        # first remaining captured file with that basename, matched files drain
+        # _dnd_state, and an unmatched-capture fallback covers encoding edge cases.
+        from collections import defaultdict, deque
+        buckets: dict = defaultdict(deque)  # decoded basename → FIFO of (index, path)
+        for i, item in enumerate(raw):
+            buckets[urllib.parse.unquote(item[0])].append((i, item[1]))
+        matched_idx: set = set()
         for nm in wanted:
-            for item in list(remaining):
-                if urllib.parse.unquote(item[0]) == nm:
-                    paths.append(item[1])
-                    remaining.remove(item)
-                    break
-        # Fallback: the Cocoa layer DID capture paths for this drop but the
-        # basenames didn't line up with the JS file names (encoding edge cases).
-        # Use what was captured rather than silently dropping the intake.
-        if not paths and remaining:
-            paths = [item[1] for item in remaining]
-            remaining.clear()
+            bucket = buckets.get(nm)
+            if bucket:
+                i, path = bucket.popleft()
+                paths.append(path)
+                matched_idx.add(i)
+        if paths:
+            # Consume ONLY the matched files; any captured-but-unmatched entries
+            # stay in _dnd_state (mirrors the old list.remove leaving the rest).
+            _dnd_state['paths'] = [item for i, item in enumerate(raw)
+                                   if i not in matched_idx]
+        else:
+            # Fallback: the Cocoa layer DID capture paths for this drop but the
+            # basenames didn't line up with the JS file names (encoding edge
+            # cases). Use what was captured rather than silently dropping the intake.
+            paths = [item[1] for item in raw]
+            _dnd_state['paths'] = []
 
         if paths:
             threading.Thread(
@@ -1467,6 +1488,14 @@ class Api:
         return str(result)
 
 
+# Minimum spacing between progressive renders during a drop. Each `progress`
+# flush is a full loadLibrary() re-fetch+re-render; at ~5/sec it stays smooth on
+# a 1500-row library (the incremental table renderer streams rows) while tracks
+# still appear as soon as they are classified. Completions arriving inside a
+# window are batched into ONE flush.
+PROGRESS_RENDER_MIN_INTERVAL = 0.2
+
+
 class UIEventQueue:
     """Thread-safe UI-event marshal for desktop worker threads (C-ASYNC).
 
@@ -1483,16 +1512,26 @@ class UIEventQueue:
 
     Event shapes (small payloads):
 
-    * ``{"type": "status",  "msg": "Analyzing i/N — name"}`` — status-bar text
-    * ``{"type": "added",   "file_path": "/abs/path"}`` — one track resolved →
-      progressive ``loadLibrary`` + mark that track queued
+    * ``{"type": "status",   "msg": "Analyzing i/N — name"}`` — status-bar text
+    * ``{"type": "progress", "file_path": "/abs/path"}`` — one track resolved →
+      COALESCED + THROTTLED by :py:meth:`drain` (≤ PROGRESS_RENDER_MIN_INTERVAL
+      apart) into a single ``{"type":"progress","file_paths":[...]}`` so a burst
+      of completions is ONE cheap render, not N stacked full re-renders
+    * ``{"type": "added",    "file_path": "/abs/path"}`` — one track resolved;
+      NOT coalesced (each is a distinct side-effect) → used where per-track
+      rendering is intentional, never during a bulk drop
     * ``{"type": "refresh"}`` — re-fetch the library (e.g. after a failed add)
-    * ``{"type": "done",    "ok": n, "total": n, "failed": n, "added": [...]}``
+    * ``{"type": "done",     "ok": n, "total": n, "failed": n, "added": [...]}``
       — end-of-batch: clear status, refresh + mark all added, toast the summary
     """
 
     def __init__(self):
         self._q = queue.Queue()
+        # Throttle state for coalesced `progress` flushes. Held across drain()
+        # calls so a burst spanning several ticks still batches to ≤1 render
+        # per PROGRESS_RENDER_MIN_INTERVAL. _last_progress_flush is monotonic.
+        self._progress_pending: list[str] = []
+        self._last_progress_flush = 0.0
 
     def emit(self, event):
         """Enqueue one UI event (called from worker threads). Non-dict payloads
@@ -1500,24 +1539,71 @@ class UIEventQueue:
         if isinstance(event, dict):
             self._q.put(event)
 
-    def drain(self):
-        """Non-blocking: return all currently-queued events in emit order,
-        coalescing consecutive identical ``status`` events into one (a status
-        bar only shows the latest text, so redundant back-to-back copies are
-        pure noise for ``evaluate_js``). Non-status events are never coalesced —
-        each represents a distinct side-effect."""
+    def drain(self, now=None):
+        """Non-blocking: return all currently-queued events in emit order.
+
+        Two coalescing rules:
+
+        * **status** — consecutive identical messages collapse to one (a status
+          bar shows only the latest text; back-to-back copies are pure noise).
+          Non-status events are never coalesced this way — each is a distinct
+          side-effect (locked by test_event_queue_does_not_coalesce_non_status_events).
+        * **progress** — these ARE coalesced+throttled: collected into a single
+          ``{"type":"progress","file_paths":[...]}`` flushed at most once per
+          PROGRESS_RENDER_MIN_INTERVAL, with any held batch folded into a
+          terminal ``done`` (which re-renders anyway) so it is never stranded.
+
+        ``now`` (monotonic seconds) is injected by the drainer for deterministic
+        throttle testing; it defaults to :func:`time.monotonic`.
+        """
+        if now is None:
+            now = time.monotonic()
         out = []
         while True:
             try:
                 ev = self._q.get_nowait()
             except queue.Empty:
                 break
-            if (ev.get("type") == "status" and out
+            t = ev.get("type")
+            if t == "progress":
+                fp = ev.get("file_path")
+                if fp:
+                    self._progress_pending.append(str(fp))
+                continue  # never pass raw progress through; flush() batches it
+            if (t == "status" and out
                     and out[-1].get("type") == "status"
                     and out[-1].get("msg") == ev.get("msg")):
                 continue  # collapse consecutive identical status
             out.append(ev)
+        self._flush_progress(out, now)
         return out
+
+    def _flush_progress(self, out, now):
+        """Emit at most one coalesced ``progress`` batch into ``out`` per throttle
+        window, or fold the batch into a terminal ``done``. No-op when nothing
+        is pending. Called only from :py:meth:`drain` after the queue is emptied."""
+        if not self._progress_pending:
+            return
+        paths = self._progress_pending
+        # A terminal `done` re-renders + marks its `added` set queued, so fold
+        # the held batch in there → zero extra renders at end-of-drop.
+        for ev in out:
+            if ev.get("type") == "done":
+                merged = list(paths)
+                for a in ev.get("added", []):
+                    if str(a) not in merged:
+                        merged.append(str(a))
+                ev["added"] = merged
+                self._progress_pending = []
+                self._last_progress_flush = now
+                return
+        # Force-flush on `refresh` (so a held batch isn't stranded behind a bare
+        # loadLibrary), otherwise respect the throttle window.
+        force = any(ev.get("type") == "refresh" for ev in out)
+        if force or now - self._last_progress_flush >= PROGRESS_RENDER_MIN_INTERVAL:
+            out.append({"type": "progress", "file_paths": list(paths)})
+            self._progress_pending = []
+            self._last_progress_flush = now
 
 
 def _ui_event_to_js(event):
@@ -1532,6 +1618,15 @@ def _ui_event_to_js(event):
         return "setStatus(" + json.dumps(event.get("msg", "")) + ");"
     if t == "refresh":
         return "loadLibrary();"
+    if t == "progress":
+        # Coalesced batch of freshly-classified tracks. Order matters: save the
+        # queue list FIRST (no render) so the single loadLibrary() that follows
+        # both fetches the new rows AND marks them queued in ONE render set
+        # (loadLibrary reads the queue list during its render). This is the
+        # progressive-appearance path — cheaper than `added` (one render, not
+        # loadLibrary + a separate markAddedTracksQueued render).
+        paths = [str(p) for p in event.get("file_paths", [])]
+        return ("addPathsToQueueNoRender(" + json.dumps(paths) + ");loadLibrary();")
     if t == "added":
         fp = event.get("file_path")
         if not fp:
@@ -1610,14 +1705,19 @@ def _process_dropped_paths(paths, host, port, ui_queue):
     updates (cheap — the only thing emitted per track), and a SINGLE batched
     reconcile (``done``) after the pool drains.
 
-    It deliberately does NOT emit a per-track ``added`` event. The old path
-    mapped each one (via :py:func:`_ui_event_to_js`) to a full ``loadLibrary()``
-    + 5-component render (~1s at 1500+ rows) on the UI thread, so dropping N
-    files re-froze the window with N stacked full renders — the same class of
-    bug as the original on-UI-thread ``httpx`` loop, just relocated to the
-    reconcile. The classify stays off the UI thread (C-ASYNC); the reconcile
-    happens once. ``addTracksClick`` never froze for the same reason — it
-    collects ``added`` and reconciles a single time after its pool drains.
+    It deliberately does NOT emit a per-track ``added`` event. ``added`` maps
+    (via :py:func:`_ui_event_to_js`) to a full ``loadLibrary()`` + 5-component
+    render (~1s at 1500+ rows) on the UI thread, and the marshal's contract is
+    that non-status events are NEVER coalesced (each is a distinct side-effect),
+    so N ``added`` events would re-freeze the window with N stacked full renders
+    — the same class of bug as the original on-UI-thread ``httpx`` loop, just
+    relocated to the reconcile.
+
+    Instead each success emits a ``progress`` event, which ``UIEventQueue`` DOES
+    coalesce + throttle (≤ ~5 renders/sec, with any held batch folded into the
+    terminal ``done``). That gives progressive appearance — a track shows up the
+    moment it is classified — without N full renders. The classify stays off the
+    UI thread (C-ASYNC); the reconcile still happens once via ``done``.
 
     SQLite access is concurrency-safe (``local_db.connect`` uses
     ``check_same_thread=False`` + a module ``_LOCK``), and ``addTracksClick``
@@ -1652,6 +1752,14 @@ def _process_dropped_paths(paths, host, port, ui_queue):
                 added.append(str(fp))
             else:
                 counters["failed"] += 1
+        # PROGRESSIVE APPEARANCE: the moment a track is classified + persisted it
+        # is reportable to the UI, not held until the whole batch drains. Emit a
+        # lightweight `progress` event per success; UIEventQueue coalesces+throttles
+        # these (see UIEventQueue.drain) so a burst of completions becomes ONE
+        # cheap render, never N stacked full re-renders (the old batch-only `done`
+        # left every dropped track invisible until the last /api/add returned).
+        if ok:
+            ui_queue.emit({"type": "progress", "file_path": str(fp)})
         ui_queue.emit({"type": "status", "msg": f"Analyzing {i}/{total} — {name}"})
         return ok
 

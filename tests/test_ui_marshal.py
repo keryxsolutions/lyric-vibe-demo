@@ -216,6 +216,86 @@ def test_ui_event_to_js_is_the_central_apply_point():
     report("drainer runs on a daemon thread", "daemon=True" in src, src)
 
 
+# ─── Progressive appearance: throttled coalescing of `progress` events ─────────
+# A bulk drop emits one `progress` per completed track. Each would be a full
+# loadLibrary() re-render, so the marshal coalesces+throttles them into ONE
+# render per PROGRESS_RENDER_MIN_INTERVAL (and folds any held batch into the
+# terminal `done`). These lock that contract without a pywebview window.
+
+def test_event_queue_coalesces_progress_into_one_batch():
+    q = local_app.UIEventQueue()
+    for fp in ["/a.mp3", "/b.mp3", "/c.mp3"]:
+        q.emit({"type": "progress", "file_path": fp})
+    d = q.drain(now=5.0)
+    report("a burst of progress collapses to a single coalesced event",
+           [e.get("type") for e in d] == ["progress"], str(d))
+    report("coalesced progress carries every path in emit order",
+           bool(d) and d[0].get("file_paths") == ["/a.mp3", "/b.mp3", "/c.mp3"], str(d))
+
+
+def test_event_queue_progress_respects_throttle():
+    q = local_app.UIEventQueue()
+    q.emit({"type": "progress", "file_path": "/a.mp3"})
+    d1 = q.drain(now=100.0)   # 100.0 - 0.0 >= interval → flush
+    report("first progress flushes (window since epoch has elapsed)",
+           [e.get("type") for e in d1] == ["progress"]
+           and d1[0]["file_paths"] == ["/a.mp3"], str(d1))
+    q.emit({"type": "progress", "file_path": "/b.mp3"})
+    d2 = q.drain(now=100.05)  # 0.05 < 0.2 → held, no render this tick
+    report("progress inside the throttle window is held (no render yet)",
+           [e.get("type") for e in d2] == [], str(d2))
+    q.emit({"type": "progress", "file_path": "/c.mp3"})
+    d3 = q.drain(now=100.3)   # 0.3 >= 0.2 → flush the held batch (b, c)
+    report("held progress flushes once the window elapses, batched in order",
+           [e.get("type") for e in d3] == ["progress"]
+           and d3[0]["file_paths"] == ["/b.mp3", "/c.mp3"], str(d3))
+
+
+def test_event_queue_progress_folds_into_done():
+    q = local_app.UIEventQueue()
+    q.emit({"type": "progress", "file_path": "/a.mp3"})
+    q.emit({"type": "progress", "file_path": "/b.mp3"})
+    q.emit({"type": "done", "ok": 2, "total": 2, "failed": 0, "added": ["/a.mp3", "/b.mp3"]})
+    d = q.drain(now=1.0)
+    report("progress folds into the terminal done (no separate progress render)",
+           [e.get("type") for e in d] == ["done"], str(d))
+    report("done carries the folded paths (deduped)",
+           bool(d) and set(d[0].get("added", [])) == {"/a.mp3", "/b.mp3"}, str(d[0].get("added")))
+
+
+def test_event_queue_progress_does_not_break_non_progress_coalescing_rules():
+    # Non-progress events still pass through untouched; progress is the ONLY type
+    # coalesced besides consecutive-identical status.
+    q = local_app.UIEventQueue()
+    q.emit({"type": "status", "msg": "Analyzing 1/2 — a.mp3"})
+    q.emit({"type": "progress", "file_path": "/a.mp3"})
+    q.emit({"type": "added", "file_path": "/a.mp3"})   # distinct side-effect, kept
+    q.emit({"type": "progress", "file_path": "/b.mp3"})
+    d = q.drain(now=9.0)
+    types = [e.get("type") for e in d]
+    report("status + added pass through while progress coalesces separately",
+           types == ["status", "added", "progress"], str(types))
+    report("coalesced progress holds both paths",
+           d[-1].get("file_paths") == ["/a.mp3", "/b.mp3"], str(d[-1]))
+
+
+def test_ui_event_to_js_progress_is_single_render():
+    js = local_app._ui_event_to_js({"type": "progress", "file_paths": ["/x/a.mp3", "/x/b.mp3"]})
+    report("progress → addPathsToQueueNoRender + a single loadLibrary()",
+           "addPathsToQueueNoRender(" in js and "loadLibrary(" in js
+           and "/x/a.mp3" in js and "/x/b.mp3" in js, js)
+    # The whole point of the progress path vs `added`: ONE render set, so the new
+    # track appears AND is marked queued without markAddedTracksQueued's extra render.
+    report("progress does NOT chain a second markAddedTracksQueued render",
+           "markAddedTracksQueued" not in js, js)
+
+
+def test_process_dropped_paths_emits_progress_per_track():
+    src = inspect.getsource(local_app._process_dropped_paths)
+    report("_process_dropped_paths emits a per-track progress event",
+           re.search(r"['\"]progress['\"]\s*,", src) is not None, src[:400])
+
+
 if __name__ == "__main__":
     print("C-ASYNC UI-event marshal checks (local_app.UIEventQueue):")
     test_event_queue_preserves_emit_order()
@@ -234,6 +314,13 @@ if __name__ == "__main__":
     test_ui_event_to_js_done_preserves_end_of_batch_behavior()
     test_ui_event_to_js_unknown_is_noop()
     test_ui_event_to_js_is_the_central_apply_point()
+    print("\nProgressive-appearance (progress throttle/coalesce) checks:")
+    test_event_queue_coalesces_progress_into_one_batch()
+    test_event_queue_progress_respects_throttle()
+    test_event_queue_progress_folds_into_done()
+    test_event_queue_progress_does_not_break_non_progress_coalescing_rules()
+    test_ui_event_to_js_progress_is_single_render()
+    test_process_dropped_paths_emits_progress_per_track()
     print(f"\nResults: {passed} passed, {failed} failed, {passed + failed} total")
     print("STATUS:", "ALL TESTS PASSED" if not failed else "FAILURES")
     sys.exit(1 if failed else 0)
