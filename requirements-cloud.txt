@@ -1,0 +1,9 @@
+# LyricVibe cloud classify proxy — Replit deploy dependencies.
+# (src/cloud_app.py + classifier + fetch_musixmatch + server_db + charts_loader)
+#
+# Local-only deps are deliberately EXCLUDED: the cloud never touches files or
+# audio, so it does NOT need mutagen, pywebview, httpx, torch, or whisper.
+# Keep this list lean — it keeps the Replit cold start fast.
+fastapi>=0.110,<1.0
+uvicorn>=0.27
+pydantic>=2.5,<3.0

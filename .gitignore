@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Secrets / local config
+.env
+packaging/cloud.conf
+
+# Build artifacts
+dist/
+build/
+*.dmg
+
+# Local test data
+test_data/
+
+# OS
+.DS_Store
