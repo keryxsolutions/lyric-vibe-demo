@@ -2603,20 +2603,35 @@ async function selectTrack(id,e){
     }catch(err){if(err&&err.name==="AbortError"){t.__resolved=false}/* else network — leave seed as-is */}
   }
   // Detail (raw analysis subset) — session-only, spec §10. Fetched once per
-  // track while its summary is still the placeholder.
-  if(t.musixmatchSummary&&t.musixmatchSummary.__placeholder){
-    t.musixmatchSummary.meaning="Loading analysis…";if(current())renderRightPane();
-    try{
-      const params="artist="+encodeURIComponent(t.artist)+"&title="+encodeURIComponent(t.title);
-      const j=await fetch("/api/detail?"+params,{signal:signal}).then(r=>r.ok?r.json():null);
-      if(j&&j.detail){
-        Object.assign(t.musixmatchSummary,{mood:j.detail.mood||"—",themes:j.detail.themes||[],language:j.detail.language||"—",moderation:j.detail.moderation||"—",explicitness:j.detail.explicitness||"—",meaning:j.detail.meaning||"—",__placeholder:false});
-        if(j.detail.referenced_religions)t.referenced_religions=j.detail.referenced_religions;
-        if(j.detail.rating)t.rating_audience=j.detail.rating.audience;
-      }else{t.musixmatchSummary.meaning="Analysis unavailable.";t.musixmatchSummary.__placeholder=false}
-    }catch(err){if(!(err&&err.name==="AbortError")){t.musixmatchSummary.meaning="Analysis unavailable.";t.musixmatchSummary.__placeholder=false}}
-    if(current())renderRightPane();
-  }
+  // track via ensureTrackDetail (shared with loadPlayer / open-pane, so the rich
+  // analysis populates when a track is PLAYED or the pane OPENED — not only on a
+  // row click, which left Meaning etc. as "—" until you clicked the row).
+  ensureTrackDetail(t,current,signal);
+}
+// Fetch the /api/detail analysis (meaning / moods / themes / moderation) the
+// first time a track becomes the focused pane track. The library payload ships
+// only a lightweight summary, so the rich analysis is loaded on demand.
+// Idempotent + concurrency-safe: __detailFetching collapses duplicate triggers
+// (e.g. load + open-pane firing together); __placeholder stays true on an
+// ABORTED fetch so a later re-select retries. `isCurrent` gates ONLY the
+// re-render — the resolved data is always cached onto the track object.
+async function ensureTrackDetail(t,isCurrent,signal){
+  if(!t||!t.musixmatchSummary||!t.musixmatchSummary.__placeholder||t.__detailFetching)return;
+  const cur=typeof isCurrent==="function"?isCurrent:function(){return true};
+  t.__detailFetching=true;
+  t.musixmatchSummary.meaning="Loading analysis…";if(cur())renderRightPane();
+  try{
+    const params="artist="+encodeURIComponent(t.artist)+"&title="+encodeURIComponent(t.title);
+    const opts=signal?{signal:signal}:{};
+    const j=await fetch("/api/detail?"+params,opts).then(r=>r.ok?r.json():null);
+    if(j&&j.detail){
+      Object.assign(t.musixmatchSummary,{mood:j.detail.mood||"—",themes:j.detail.themes||[],language:j.detail.language||"—",moderation:j.detail.moderation||"—",explicitness:j.detail.explicitness||"—",meaning:j.detail.meaning||"—",__placeholder:false});
+      if(j.detail.referenced_religions)t.referenced_religions=j.detail.referenced_religions;
+      if(j.detail.rating)t.rating_audience=j.detail.rating.audience;
+    }else{t.musixmatchSummary.meaning="Analysis unavailable.";t.musixmatchSummary.__placeholder=false}
+  }catch(err){if(!(err&&err.name==="AbortError")){t.musixmatchSummary.meaning="Analysis unavailable.";t.musixmatchSummary.__placeholder=false}}
+  finally{t.__detailFetching=false}
+  if(cur())renderRightPane();
 }
 // Pure (DOM-free) auto-play decision (Pass 6 §3.x): unit-tested via node -e.
 // Truthy autoPlayOnLoad → play on load; falsy → just load (info preview).
@@ -2638,6 +2653,7 @@ function loadPlayer(id,opts){
                    // (applySelectionClasses + refreshPlaybackRows), so loading
                    // a track never rebuilds the whole table.
   applySelectionClasses();refreshPlaybackRows([oldId,id]);renderRightPane();
+  ensureTrackDetail(t,function(){return state.playerTrackId===t.id});   // populate Meaning/etc. for the now-loaded track (pane shows it when opened)
   requestAnimationFrame(function(){
     if(shouldPlay&&a){const p=a.play();if(p&&p.catch)p.catch(()=>{commitPlaybackState(false);toast("Audio playback was blocked — press Play to start.")})}
   });
@@ -2802,6 +2818,9 @@ function toggleRightPane(){
   state.rightPaneOpen=!state.rightPaneOpen;
   document.getElementById("rightPane").classList.toggle("collapsed",!state.rightPaneOpen);
   updatePaneToggle();
+  // Populate the rich analysis (Meaning etc.) for the pane track as soon as the
+  // pane opens — not only on a row click (idempotent via ensureTrackDetail).
+  if(state.rightPaneOpen){const t=getTrackById(state.selectedTrackId);if(t)ensureTrackDetail(t,function(){return state.selectedTrackId===t.id})}
   requestAnimationFrame(()=>{relayoutAll();requestAnimationFrame(renderWaveform)});
   setTimeout(relayoutAll,230);   // re-check overflow/gradient after the .2s width transition settles (#sidebar-toggle)
 }

@@ -1578,6 +1578,18 @@ def test_i7_playback_drop_and_vibe_gradient_contracts():
     report("player vibe gradients are gated by real overflow before edge classes",
            bool(overflow) and "const canOverflow" in overflow and "canOverflow&&" in overflow,
            overflow)
+    # Right-pane analysis (Meaning/Mood/etc.) must populate when a track is
+    # PLAYED or the pane OPENED — not only on a row click (which left it as "—").
+    report("loadPlayer fetches the track's analysis on load (ensureTrackDetail)",
+           bool(load) and "ensureTrackDetail(" in load, load[:300] if load else "missing loadPlayer")
+    etd = extract_function(ui, "ensureTrackDetail")
+    report("ensureTrackDetail defined + idempotent (__placeholder + __detailFetching guards)",
+           bool(etd) and "__placeholder" in etd and "__detailFetching" in etd
+           and "finally{t.__detailFetching=false}" in etd, etd[:300] if etd else "missing ensureTrackDetail")
+    top = extract_function(ui, "toggleRightPane")
+    report("toggleRightPane populates detail for the pane track when it opens",
+           bool(top) and "ensureTrackDetail(" in top and "state.rightPaneOpen" in top,
+           top[:300] if top else "missing toggleRightPane")
 
 
 def test_vibe_chip_colors_complete():
